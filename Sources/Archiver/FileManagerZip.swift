@@ -25,9 +25,11 @@ extension FileManager {
 
         repeat {
 
-            let name = try archive.currentFilename()
+            // Some packers emit Windows separators; normalize so
+            // Payload/DmIOS.app/Info.plist is found either way.
+            let name = try archive.currentFilename().replacingOccurrences(of: "\\", with: "/")
 
-            if name.hasPrefix("__MACOSX") {
+            if name.hasPrefix("__MACOSX") || name.contains("../") || name.hasPrefix("/") {
                 verboseLog("[SideSign] FileManager.unzipArchive: skipping __MACOSX entry: \(name)")
                 continue
             }
@@ -43,11 +45,34 @@ extension FileManager {
 
             if name.hasSuffix("/") {
                 verboseLog("[SideSign] FileManager.unzipArchive: creating directory: \(outputURL.path)")
+                // Never create read-only directories from stored
+                // permissions: later entries inside them would fail to
+                // extract (a missing Info.plist then reads as a broken
+                // app bundle).
                 try createDirectory(
                     at: outputURL,
                     withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: NSNumber(value: permissions)]
+                    attributes: [.posixPermissions: NSNumber(value: permissions | 0o700)]
                 )
+                continue
+            }
+
+            // Symlink entries carry the target path as content; writing
+            // them as regular files breaks bundles that link Info.plist
+            // or frameworks.
+            if let entry = try? archive.currentEntry(), entry.isSymlink {
+                let target = String(decoding: try archive.readCurrentFile(), as: UTF8.self)
+                try createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fileExists(atPath: outputURL.path) { try removeItem(at: outputURL) }
+                try createSymbolicLink(atPath: outputURL.path, withDestinationPath: target)
+                continue
+            }
+
+            // Duplicate placeholder entries (zero bytes) must not wipe a
+            // real file extracted earlier, e.g. Info.plist.
+            if let entry = try? archive.currentEntry(), entry.uncompressedSize == 0,
+               let existing = try? attributesOfItem(atPath: outputURL.path),
+               let size = existing[.size] as? NSNumber, size.int64Value > 0 {
                 continue
             }
 
@@ -60,7 +85,7 @@ extension FileManager {
             try archive.extractCurrentFile(to: outputURL)
 
             if permissions != 0 {
-                try setAttributes([.posixPermissions: NSNumber(value: permissions)], ofItemAtPath: outputURL.path)
+                try setAttributes([.posixPermissions: NSNumber(value: permissions | 0o600)], ofItemAtPath: outputURL.path)
             }
 
             if let attributes = try? attributesOfItem(atPath: outputURL.path),
