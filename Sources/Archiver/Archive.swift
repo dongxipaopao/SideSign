@@ -286,7 +286,14 @@ public enum Archive {
                                 stream.src_size = srcCount
                                 stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
                                 stream.dst_size = dstPtr.count
-                                let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                                // FINALIZE only on a call with no input
+                                // left to feed, per Apple's stream sample:
+                                // setting it while src still holds the
+                                // entry's last chunk (every entry whose
+                                // compressed size fits one chunk) makes
+                                // the decoder reject otherwise intact
+                                // deflate data.
+                                let flags: Int32 = (srcCount == 0 && remaining == 0) ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
                                 status = compression_stream_process(&stream, flags)
                                 produced = dstPtr.count - stream.dst_size
                                 consumed = srcCount - stream.src_size
@@ -696,7 +703,7 @@ public enum Archive {
                                     dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
                                         stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
                                         stream.dst_size = dstPtr.count
-                                        let flags: Int32 = isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                                        let flags: Int32 = (isLast && stream.src_size == 0) ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
                                         status = compression_stream_process(&stream, flags)
                                         produced = dstPtr.count - stream.dst_size
                                         if produced > 0 {
