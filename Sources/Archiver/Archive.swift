@@ -250,12 +250,12 @@ public enum Archive {
                             while stream.src_size > 0 {
                                 try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
                                     stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
-                                    stream.dst_size = dstBuffer.count
+                                    stream.dst_size = dstPtr.count
                                     let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
                                     status = compression_stream_process(&stream, flags)
-                                    let produced = dstBuffer.count - stream.dst_size
+                                    let produced = dstPtr.count - stream.dst_size
                                     if produced > 0 {
-                                        try emit(Data(dstBuffer[0..<produced]))
+                                        try emit(Data(bytes: dstPtr.baseAddress!, count: produced))
                                     }
                                     if status == COMPRESSION_STATUS_ERROR {
                                         throw Archive.Error.corruptArchive(fileURL)
@@ -272,13 +272,13 @@ public enum Archive {
                         // Finalize with no more input.
                         try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
                             stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
-                            stream.dst_size = dstBuffer.count
+                            stream.dst_size = dstPtr.count
                             stream.src_ptr = UnsafePointer<UInt8>(bitPattern: 1)!
                             stream.src_size = 0
                             status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-                            let produced = dstBuffer.count - stream.dst_size
+                            let produced = dstPtr.count - stream.dst_size
                             if produced > 0 {
-                                try emit(Data(dstBuffer[0..<produced]))
+                                try emit(Data(bytes: dstPtr.baseAddress!, count: produced))
                             }
                         }
                         if status == COMPRESSION_STATUS_OK {
@@ -614,13 +614,13 @@ public enum Archive {
                                 while ok && (stream.src_size > 0 || isLast) {
                                     dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
                                         stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
-                                        stream.dst_size = dstBuffer.count
+                                        stream.dst_size = dstPtr.count
                                         let flags: Int32 = isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
                                         status = compression_stream_process(&stream, flags)
-                                        let produced = dstBuffer.count - stream.dst_size
+                                        let produced = dstPtr.count - stream.dst_size
                                         if produced > 0 {
                                             do {
-                                                try output.write(contentsOf: Data(dstBuffer[0..<produced]))
+                                                try output.write(contentsOf: Data(bytes: dstPtr.baseAddress!, count: produced))
                                                 compressed += UInt64(produced)
                                             } catch { ok = false }
                                         }
