@@ -185,7 +185,7 @@ public enum Archive {
                 throw Archive.Error.readFailed(fileURL)
             }
             guard localHeaderData.readUInt32LE(at: 0) == 0x04034b50 else {
-                throw Archive.Error.corruptArchive(fileURL)
+                throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): no local header at offset \(entry.localHeaderOffset)")
             }
             let nameLen = Int(localHeaderData.readUInt16LE(at: 26))
             let extraLen = Int(localHeaderData.readUInt16LE(at: 28))
@@ -214,6 +214,28 @@ public enum Archive {
                 crc = data.withUnsafeBytes { libdeflate_crc32(crc, $0.baseAddress, $0.count) }
                 try output.write(contentsOf: data)
                 written += Int64(data.count)
+                if written > entry.uncompressedSize {
+                    throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): produced more than the \(entry.uncompressedSize) bytes the central directory declares")
+                }
+            }
+
+            // Whole-entry libdeflate retry for a deflate entry the streaming
+            // decoder rejected. It only succeeds when the decompressed bytes
+            // match the declared size and CRC exactly, so a genuinely
+            // damaged entry still fails here; a streaming-decoder
+            // misjudgment on intact data installs instead of erroring.
+            var triedFallback = false
+            func libdeflateFallback() throws {
+                triedFallback = true
+                let data = try extractData(for: entry)
+                try output.seek(toOffset: 0)
+                try output.truncate(atOffset: 0)
+                if !data.isEmpty {
+                    try output.write(contentsOf: data)
+                }
+                written = Int64(data.count)
+                crc = data.withUnsafeBytes { libdeflate_crc32(0, $0.baseAddress, $0.count) }
+                remaining = 0
             }
 
             if entry.compressionMethod == 0 {
@@ -226,84 +248,122 @@ public enum Archive {
                     try emit(data)
                 }
             } else if entry.compressionMethod == 8 {
+                if entry.uncompressedSize == 0 {
+                    // Empty file: packers emit a 0-byte payload or a 2-byte
+                    // empty deflate block; neither needs the decoder, and
+                    // finalizing an empty stream reads as an error.
+                    remaining = 0
+                } else {
                 #if canImport(Compression)
-                var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!, dst_size: 0, src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!, src_size: 0, state: nil)
-                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
-                    throw Archive.Error.readFailed(fileURL)
-                }
-                defer { compression_stream_destroy(&stream) }
-                var dstBuffer = [UInt8](repeating: 0, count: chunkSize)
-                var status = COMPRESSION_STATUS_OK
-                while status == COMPRESSION_STATUS_OK {
-                    if stream.src_size == 0 && remaining > 0 {
-                        let want = Int(min(Int64(chunkSize), remaining))
-                        guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
-                            throw Archive.Error.readFailed(fileURL)
+                do {
+                    var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!, dst_size: 0, src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!, src_size: 0, state: nil)
+                    guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+                        throw Archive.Error.readFailed(fileURL)
+                    }
+                    defer { compression_stream_destroy(&stream) }
+                    var dstBuffer = [UInt8](repeating: 0, count: chunkSize)
+                    // Input the decoder has not consumed yet. It may stop
+                    // mid-chunk when it needs more input to finish a symbol
+                    // or block, or when the output buffer filled; the tail
+                    // is carried over, never treated as corruption.
+                    var pending: [UInt8] = []
+                    var status = COMPRESSION_STATUS_OK
+                    while status == COMPRESSION_STATUS_OK {
+                        if pending.isEmpty && remaining > 0 {
+                            let want = Int(min(Int64(chunkSize), remaining))
+                            guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
+                                throw Archive.Error.readFailed(fileURL)
+                            }
+                            remaining -= Int64(data.count)
+                            pending = [UInt8](data)
                         }
-                        remaining -= Int64(data.count)
-                        // Keep the chunk alive for the process call below by
-                        // copying it into a stable buffer.
-                        let srcBuffer = [UInt8](data)
-                        try srcBuffer.withUnsafeBufferPointer { srcPtr in
-                            stream.src_ptr = srcPtr.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
-                            stream.src_size = srcBuffer.count
-                            while stream.src_size > 0 {
-                                try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
-                                    stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
-                                    stream.dst_size = dstPtr.count
-                                    let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
-                                    status = compression_stream_process(&stream, flags)
-                                    let produced = dstPtr.count - stream.dst_size
-                                    if produced > 0 {
-                                        try emit(Data(bytes: dstPtr.baseAddress!, count: produced))
-                                    }
-                                    if status == COMPRESSION_STATUS_ERROR {
-                                        throw Archive.Error.corruptArchive(fileURL)
-                                    }
-                                    if produced == 0 && stream.src_size > 0 && status == COMPRESSION_STATUS_OK {
-                                        // No progress: avoid spinning forever.
-                                        throw Archive.Error.corruptArchive(fileURL)
-                                    }
+                        let srcCount = pending.count
+                        var produced = 0
+                        var consumed = 0
+                        try pending.withUnsafeBufferPointer { srcPtr in
+                            try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                                stream.src_ptr = srcPtr.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
+                                stream.src_size = srcCount
+                                stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
+                                stream.dst_size = dstPtr.count
+                                let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                                status = compression_stream_process(&stream, flags)
+                                produced = dstPtr.count - stream.dst_size
+                                consumed = srcCount - stream.src_size
+                                if produced > 0 {
+                                    try emit(Data(bytes: dstPtr.baseAddress!, count: produced))
                                 }
-                                if status == COMPRESSION_STATUS_END { break }
                             }
                         }
-                    } else if remaining == 0 {
-                        // Finalize with no more input.
-                        try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
-                            stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
-                            stream.dst_size = dstPtr.count
-                            stream.src_ptr = UnsafePointer<UInt8>(bitPattern: 1)!
-                            stream.src_size = 0
-                            status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-                            let produced = dstPtr.count - stream.dst_size
-                            if produced > 0 {
-                                try emit(Data(bytes: dstPtr.baseAddress!, count: produced))
-                            }
+                        if consumed > 0 {
+                            pending.removeFirst(consumed)
                         }
-                        if status == COMPRESSION_STATUS_OK {
-                            throw Archive.Error.corruptArchive(fileURL)
+                        if status == COMPRESSION_STATUS_ERROR {
+                            throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): deflate decoder error")
+                        }
+                        if status == COMPRESSION_STATUS_END {
+                            break
+                        }
+                        if produced == 0 && consumed == 0 {
+                            if remaining > 0 {
+                                // No progress on this input alone: the
+                                // decoder needs the next chunk appended to
+                                // the unconsumed tail before it can proceed.
+                                let want = Int(min(Int64(chunkSize), remaining))
+                                guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
+                                    throw Archive.Error.readFailed(fileURL)
+                                }
+                                remaining -= Int64(data.count)
+                                pending += [UInt8](data)
+                                continue
+                            }
+                            // No input left, no output produced, input not
+                            // consumed: the stream is genuinely stuck. (The
+                            // old loop also threw here after a single
+                            // finalize call even when output was still
+                            // draining, and whenever a chunk boundary left
+                            // input unconsumed with no output yet.)
+                            throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): deflate stream stalled with \(pending.count) unconsumed bytes")
                         }
                     }
-                }
-                guard status == COMPRESSION_STATUS_END else {
-                    throw Archive.Error.corruptArchive(fileURL)
+                    guard status == COMPRESSION_STATUS_END else {
+                        throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): deflate stream did not terminate")
+                    }
+                } catch let error as Archive.Error {
+                    switch error {
+                    case .corruptEntry, .corruptArchive:
+                        // iBuilder-style exports deflate only entries up to
+                        // 16 MiB; the cap keeps a fallback retry from
+                        // loading a multi-GB entry into memory.
+                        guard entry.uncompressedSize <= 134_217_728 else { throw error }
+                        try libdeflateFallback()
+                    default:
+                        throw error
+                    }
                 }
                 #else
                 let data = try extractData(for: entry)
                 try emit(data)
                 remaining = 0
                 #endif
+                }
             } else {
-                throw Archive.Error.corruptArchive(fileURL)
+                throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): unsupported compression method \(entry.compressionMethod)")
             }
 
+            if entry.compressionMethod == 8 && !triedFallback
+                && entry.uncompressedSize > 0 && entry.uncompressedSize <= 134_217_728
+                && (written != entry.uncompressedSize || (entry.crc != 0 && crc != entry.crc)) {
+                // Streaming decoder ended but disagrees with the directory:
+                // let libdeflate arbitrate before calling it corrupt.
+                try libdeflateFallback()
+            }
             try output.synchronize()
             guard written == entry.uncompressedSize else {
-                throw Archive.Error.corruptArchive(fileURL)
+                throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): extracted \(written) of \(entry.uncompressedSize) bytes")
             }
             if entry.crc != 0 && crc != entry.crc {
-                throw Archive.Error.corruptArchive(fileURL)
+                throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): CRC mismatch (expected \(String(entry.crc, radix: 16)), got \(String(crc, radix: 16)))")
             }
         }
 
@@ -366,7 +426,7 @@ public enum Archive {
 
                 guard result == LIBDEFLATE_SUCCESS, actualOutBytes == Int(entry.uncompressedSize) else {
                     debugLog("[SideSign] Archive.Reader decompress failed with libdeflate result: \(result.rawValue)")
-                    throw Archive.Error.corruptArchive(fileURL)
+                    throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): libdeflate failed (result \(result.rawValue))")
                 }
 
                 if entry.crc != 0 {
@@ -375,7 +435,7 @@ public enum Archive {
                     }
                     guard computedCRC == entry.crc else {
                         debugLog("[SideSign] Archive.Reader CRC mismatch for \(entry.filename): expected \(entry.crc), got \(computedCRC)")
-                        throw Archive.Error.corruptArchive(fileURL)
+                        throw Archive.Error.corruptEntry(fileURL, "\(entry.filename): CRC mismatch (expected \(String(entry.crc, radix: 16)), got \(String(computedCRC, radix: 16)))")
                     }
                 }
                 return uncompressed
@@ -398,10 +458,23 @@ public enum Archive {
             }
 
             var eocdOffsetInSearch: Int? = nil
+            // Prefer the signature whose declared comment length accounts
+            // for exactly the trailing bytes, so an EOCD signature embedded
+            // in a zip comment is not mistaken for the record itself. Fall
+            // back to the last signature for archives with trailing junk.
             for i in stride(from: searchData.count - 22, through: 0, by: -1) {
-                if searchData.readUInt32LE(at: i) == 0x06054b50 {
+                if searchData.readUInt32LE(at: i) == 0x06054b50,
+                   i + 22 + Int(searchData.readUInt16LE(at: i + 20)) == searchData.count {
                     eocdOffsetInSearch = i
                     break
+                }
+            }
+            if eocdOffsetInSearch == nil {
+                for i in stride(from: searchData.count - 22, through: 0, by: -1) {
+                    if searchData.readUInt32LE(at: i) == 0x06054b50 {
+                        eocdOffsetInSearch = i
+                        break
+                    }
                 }
             }
 
@@ -447,10 +520,14 @@ public enum Archive {
 
             var entries: [Entry] = []
             var offset = 0
-            for _ in 0..<totalEntries {
-                guard offset + 46 <= cdData.count else { break }
+            for entryIndex in 0..<totalEntries {
+                guard offset + 46 <= cdData.count else {
+                    throw Archive.Error.corruptEntry(fileURL, "central directory truncated at entry \(entryIndex) of \(totalEntries)")
+                }
                 let magic = cdData.readUInt32LE(at: offset)
-                guard magic == 0x02014b50 else { break }
+                guard magic == 0x02014b50 else {
+                    throw Archive.Error.corruptEntry(fileURL, "central directory entry \(entryIndex) of \(totalEntries) has a bad signature")
+                }
 
                 let method = cdData.readUInt16LE(at: offset + 10)
                 let crc = cdData.readUInt32LE(at: offset + 16)
@@ -463,7 +540,9 @@ public enum Archive {
                 var localOffset = UInt64(cdData.readUInt32LE(at: offset + 42))
 
                 let nameStart = offset + 46
-                guard nameStart + nameLen + extraLen <= cdData.count else { break }
+                guard nameStart + nameLen + extraLen + commentLen <= cdData.count else {
+                    throw Archive.Error.corruptEntry(fileURL, "central directory entry \(entryIndex) of \(totalEntries) overruns the directory")
+                }
 
                 // ZIP64 extra field (0x0001): 64-bit values, in order, for
                 // each classic field that is saturated.
@@ -612,12 +691,14 @@ public enum Archive {
                                 stream.src_ptr = srcPtr.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
                                 stream.src_size = srcBuffer.count
                                 while ok && (stream.src_size > 0 || isLast) {
+                                    let srcBefore = stream.src_size
+                                    var produced = 0
                                     dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
                                         stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
                                         stream.dst_size = dstPtr.count
                                         let flags: Int32 = isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
                                         status = compression_stream_process(&stream, flags)
-                                        let produced = dstPtr.count - stream.dst_size
+                                        produced = dstPtr.count - stream.dst_size
                                         if produced > 0 {
                                             do {
                                                 try output.write(contentsOf: Data(bytes: dstPtr.baseAddress!, count: produced))
@@ -627,9 +708,13 @@ public enum Archive {
                                         if status == COMPRESSION_STATUS_ERROR { ok = false }
                                     }
                                     if status == COMPRESSION_STATUS_END { break }
-                                    if isLast && stream.src_size == 0 && status == COMPRESSION_STATUS_OK {
-                                        // Finalize produced nothing and did not
-                                        // end: treat as failure, store instead.
+                                    if isLast && stream.src_size == 0 && status == COMPRESSION_STATUS_OK
+                                        && produced == 0 && srcBefore == 0 {
+                                        // Finalize with no input left produced
+                                        // nothing and did not end: genuinely
+                                        // stuck, store instead. (Output still
+                                        // draining after the input ran out is
+                                        // normal and must keep looping.)
                                         ok = false
                                     }
                                 }
@@ -880,6 +965,10 @@ public enum Archive {
     public enum Error: Swift.Error, LocalizedError {
         case fileNotFound(URL)
         case corruptArchive(URL)
+        /// Corrupt (or unsupported) with the entry and reason named, so a
+        /// failure on a multi-GB game package is diagnosable from the
+        /// alert alone instead of a bare "appears to be corrupt".
+        case corruptEntry(URL, String)
         case readFailed(URL)
         case writeFailed(URL)
         case missingAppBundle(URL)
@@ -890,6 +979,8 @@ public enum Archive {
                 return "File not found: \(url.lastPathComponent)"
             case .corruptArchive(let url):
                 return "Archive appears to be corrupt: \(url.lastPathComponent)"
+            case .corruptEntry(let url, let detail):
+                return "Archive appears to be corrupt: \(url.lastPathComponent) (\(detail))"
             case .readFailed(let url):
                 return "Failed to read archive: \(url.lastPathComponent)"
             case .writeFailed(let url):

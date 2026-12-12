@@ -192,6 +192,10 @@ extension FileManager {
             }
         }
 
+        // Close explicitly: relying on Writer.deinit swallowed close
+        // errors (disk full while writing the central directory) and
+        // returned a truncated IPA as if packaging had succeeded.
+        try writer.close()
         verboseLog("[SideSign] FileManager.zipAppBundle completed. Packaged ipa path: \(ipaURL.path)")
         return ipaURL
     }
