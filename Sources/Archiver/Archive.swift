@@ -245,11 +245,11 @@ public enum Archive {
                         // copying it into a stable buffer.
                         let srcBuffer = [UInt8](data)
                         try srcBuffer.withUnsafeBufferPointer { srcPtr in
-                            stream.src_ptr = srcPtr.baseAddress
+                            stream.src_ptr = srcPtr.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
                             stream.src_size = srcBuffer.count
                             while stream.src_size > 0 {
                                 try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
-                                    stream.dst_ptr = dstPtr.baseAddress
+                                    stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
                                     stream.dst_size = dstBuffer.count
                                     let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
                                     status = compression_stream_process(&stream, flags)
@@ -271,9 +271,9 @@ public enum Archive {
                     } else if remaining == 0 {
                         // Finalize with no more input.
                         try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
-                            stream.dst_ptr = dstPtr.baseAddress
+                            stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
                             stream.dst_size = dstBuffer.count
-                            stream.src_ptr = nil
+                            stream.src_ptr = UnsafePointer<UInt8>(bitPattern: 1)!
                             stream.src_size = 0
                             status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
                             let produced = dstBuffer.count - stream.dst_size
@@ -609,11 +609,11 @@ public enum Archive {
                             }
                             let srcBuffer = [UInt8](chunk ?? Data())
                             srcBuffer.withUnsafeBufferPointer { srcPtr in
-                                stream.src_ptr = srcPtr.baseAddress
+                                stream.src_ptr = srcPtr.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
                                 stream.src_size = srcBuffer.count
                                 while ok && (stream.src_size > 0 || isLast) {
                                     dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
-                                        stream.dst_ptr = dstPtr.baseAddress
+                                        stream.dst_ptr = dstPtr.baseAddress ?? UnsafeMutablePointer<UInt8>(bitPattern: 1)!
                                         stream.dst_size = dstBuffer.count
                                         let flags: Int32 = isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
                                         status = compression_stream_process(&stream, flags)
