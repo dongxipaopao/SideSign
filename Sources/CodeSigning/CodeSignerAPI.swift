@@ -105,7 +105,15 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                             continue
                         }
 
-                        filteredEntitlements[key] = try groups.map { group in
+                        filteredEntitlements[key] = try groups.map { rawGroup in
+                            // Expand unexpanded build-setting placeholders some IPAs ship with,
+                            // e.g. "$(AppIdentifierPrefix)com.example.app"; installd rejects raw $(...).
+                            var group = rawGroup
+                                .replacingOccurrences(of: "$(AppIdentifierPrefix)", with: matchedProfile.teamIdentifier + ".")
+                                .replacingOccurrences(of: "$(TeamIdentifierPrefix)", with: matchedProfile.teamIdentifier + ".")
+                            while let start = group.range(of: "$("), let end = group.range(of: ")", range: start.upperBound..<group.endIndex) {
+                                group.removeSubrange(start.lowerBound..<end.upperBound)
+                            }
                             guard let separator = group.firstIndex(of: ".") else {
                                 debugLog("[SideSign] The keychain access group does not contain a Team ID prefix")
                                 verboseLog("[SideSign] Group: '\(group)'")
@@ -120,6 +128,25 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                 {
                     filteredEntitlements.removeValue(forKey: key)
                 }
+            }
+
+            // Drop any entitlement value still carrying a raw $(...) build-setting
+            // placeholder; signing with it makes installd reject the app.
+            func containsPlaceholder(_ value: Any) -> Bool {
+                if let string = value as? String { return string.contains("$(") }
+                if let array = value as? [Any] { return array.contains(where: containsPlaceholder) }
+                if let dict = value as? [String: Any] { return dict.values.contains(where: containsPlaceholder) }
+                return false
+            }
+            for (key, value) in filteredEntitlements where containsPlaceholder(value) {
+                if var array = value as? [String] {
+                    array.removeAll { $0.contains("$(") }
+                    if array.isEmpty { filteredEntitlements.removeValue(forKey: key) }
+                    else { filteredEntitlements[key] = array }
+                } else {
+                    filteredEntitlements.removeValue(forKey: key)
+                }
+                verboseLog("[SideSign] Removed raw placeholder from entitlement \(key)")
             }
 
             verboseLog("[SideSign] Filtered entitlements for signing: \(filteredEntitlements)")
