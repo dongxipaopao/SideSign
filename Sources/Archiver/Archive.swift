@@ -8,6 +8,9 @@
 
 import Foundation
 import libdeflate
+#if canImport(Compression)
+import Compression
+#endif
 
 #if canImport(Darwin)
 import Darwin
@@ -34,6 +37,10 @@ public enum Archive {
 
         public var isDirectory: Bool {
             return filename.hasSuffix("/") || ((externalAttributes >> 16) & 0o040000 != 0)
+        }
+
+        public var isSymlink: Bool {
+            return ((externalAttributes >> 16) & 0o170000) == 0o120000
         }
 
         public var posixPermissions: UInt32 {
@@ -164,10 +171,140 @@ public enum Archive {
             let parentDir = destinationURL.deletingLastPathComponent()
             try fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
-            let data = try extractData(for: entry)
-            try data.write(to: destinationURL, options: .atomic)
-            applyPermissions(entry.posixPermissions, to: destinationURL)
+            // Stream to disk in chunks. Loading a multi-GB entry (e.g. a
+            // game's RomFS.img) into Data first gets the app jetsam-killed
+            // on iPhone long before extraction finishes.
+            try extractStreaming(entry, to: destinationURL)
+            applyPermissions(entry.posixPermissions | 0o600, to: destinationURL)
             verboseLog("[SideSign] Archive.Reader.extractCurrentFile completed successfully")
+        }
+
+        private func entryDataOffset(_ entry: Entry) throws -> UInt64 {
+            try fileHandle.seek(toOffset: entry.localHeaderOffset)
+            guard let localHeaderData = try fileHandle.read(upToCount: 30), localHeaderData.count == 30 else {
+                throw Archive.Error.readFailed(fileURL)
+            }
+            guard localHeaderData.readUInt32LE(at: 0) == 0x04034b50 else {
+                throw Archive.Error.corruptArchive(fileURL)
+            }
+            let nameLen = Int(localHeaderData.readUInt16LE(at: 26))
+            let extraLen = Int(localHeaderData.readUInt16LE(at: 28))
+            return entry.localHeaderOffset + 30 + UInt64(nameLen + extraLen)
+        }
+
+        private func extractStreaming(_ entry: Entry, to destinationURL: URL) throws {
+            let fileManager = FileManager.default
+            if fileManager.fileExists(atPath: destinationURL.path) {
+                try fileManager.removeItem(at: destinationURL)
+            }
+            guard fileManager.createFile(atPath: destinationURL.path, contents: nil) else {
+                throw Archive.Error.writeFailed(destinationURL)
+            }
+            let output = try FileHandle(forWritingTo: destinationURL)
+            defer { try? output.close() }
+
+            try fileHandle.seek(toOffset: try entryDataOffset(entry))
+            var remaining = entry.compressedSize
+            var written: Int64 = 0
+            var crc: UInt32 = 0
+            let chunkSize = 1_048_576
+
+            func emit(_ data: Data) throws {
+                if data.isEmpty { return }
+                crc = data.withUnsafeBytes { libdeflate_crc32(crc, $0.baseAddress, $0.count) }
+                try output.write(contentsOf: data)
+                written += Int64(data.count)
+            }
+
+            if entry.compressionMethod == 0 {
+                while remaining > 0 {
+                    let want = Int(min(Int64(chunkSize), remaining))
+                    guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
+                        throw Archive.Error.readFailed(fileURL)
+                    }
+                    remaining -= Int64(data.count)
+                    try emit(data)
+                }
+            } else if entry.compressionMethod == 8 {
+                #if canImport(Compression)
+                var stream = compression_stream(dst_ptr: nil, dst_size: 0, src_ptr: nil, src_size: 0, state: nil)
+                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+                    throw Archive.Error.readFailed(fileURL)
+                }
+                defer { compression_stream_destroy(&stream) }
+                var dstBuffer = [UInt8](repeating: 0, count: chunkSize)
+                var status = COMPRESSION_STATUS_OK
+                while status == COMPRESSION_STATUS_OK {
+                    if stream.src_size == 0 && remaining > 0 {
+                        let want = Int(min(Int64(chunkSize), remaining))
+                        guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
+                            throw Archive.Error.readFailed(fileURL)
+                        }
+                        remaining -= Int64(data.count)
+                        // Keep the chunk alive for the process call below by
+                        // copying it into a stable buffer.
+                        let srcBuffer = [UInt8](data)
+                        try srcBuffer.withUnsafeBufferPointer { srcPtr in
+                            stream.src_ptr = srcPtr.baseAddress
+                            stream.src_size = srcBuffer.count
+                            while stream.src_size > 0 {
+                                try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                                    stream.dst_ptr = dstPtr.baseAddress
+                                    stream.dst_size = dstBuffer.count
+                                    let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                                    status = compression_stream_process(&stream, flags)
+                                    let produced = dstBuffer.count - stream.dst_size
+                                    if produced > 0 {
+                                        try emit(Data(dstBuffer[0..<produced]))
+                                    }
+                                    if status == COMPRESSION_STATUS_ERROR {
+                                        throw Archive.Error.corruptArchive(fileURL)
+                                    }
+                                    if produced == 0 && stream.src_size > 0 && status == COMPRESSION_STATUS_OK {
+                                        // No progress: avoid spinning forever.
+                                        throw Archive.Error.corruptArchive(fileURL)
+                                    }
+                                }
+                                if status == COMPRESSION_STATUS_END { break }
+                            }
+                        }
+                    } else if remaining == 0 {
+                        // Finalize with no more input.
+                        try dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                            stream.dst_ptr = dstPtr.baseAddress
+                            stream.dst_size = dstBuffer.count
+                            stream.src_ptr = nil
+                            stream.src_size = 0
+                            status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                            let produced = dstBuffer.count - stream.dst_size
+                            if produced > 0 {
+                                try emit(Data(dstBuffer[0..<produced]))
+                            }
+                        }
+                        if status == COMPRESSION_STATUS_OK {
+                            throw Archive.Error.corruptArchive(fileURL)
+                        }
+                    }
+                }
+                guard status == COMPRESSION_STATUS_END else {
+                    throw Archive.Error.corruptArchive(fileURL)
+                }
+                #else
+                let data = try extractData(for: entry)
+                try emit(data)
+                remaining = 0
+                #endif
+            } else {
+                throw Archive.Error.corruptArchive(fileURL)
+            }
+
+            try output.synchronize()
+            guard written == entry.uncompressedSize else {
+                throw Archive.Error.corruptArchive(fileURL)
+            }
+            if entry.crc != 0 && crc != entry.crc {
+                throw Archive.Error.corruptArchive(fileURL)
+            }
         }
 
         private func extractData(for entry: Entry) throws -> Data {
@@ -272,11 +409,34 @@ public enum Archive {
                 throw Archive.Error.corruptArchive(fileURL)
             }
 
-            let totalEntries = searchData.readUInt16LE(at: eocdPos + 10)
-            let cdSize = UInt64(searchData.readUInt32LE(at: eocdPos + 12))
-            let cdOffset = UInt64(searchData.readUInt32LE(at: eocdPos + 16))
+            var totalEntries = UInt64(searchData.readUInt16LE(at: eocdPos + 10))
+            var cdSize = UInt64(searchData.readUInt32LE(at: eocdPos + 12))
+            var cdOffset = UInt64(searchData.readUInt32LE(at: eocdPos + 16))
 
-            guard cdOffset + cdSize <= fileSize else {
+            // ZIP64: saturated EOCD fields mean the real values live in the
+            // ZIP64 end-of-central-directory record, located via the locator
+            // immediately before the classic EOCD. Packers emit this once an
+            // archive passes ~2-4 GB, exactly the large-game case.
+            if totalEntries == 0xFFFF || cdSize == 0xFFFF_FFFF || cdOffset == 0xFFFF_FFFF {
+                let eocdAbsolute = searchOffset + UInt64(eocdPos)
+                guard eocdAbsolute >= 20 else { throw Archive.Error.corruptArchive(fileURL) }
+                try handle.seek(toOffset: eocdAbsolute - 20)
+                guard let locator = try handle.read(upToCount: 20), locator.count == 20,
+                      locator.readUInt32LE(at: 0) == 0x07064b50 else {
+                    throw Archive.Error.corruptArchive(fileURL)
+                }
+                let zip64Offset = locator.readUInt64LE(at: 8)
+                try handle.seek(toOffset: zip64Offset)
+                guard let record = try handle.read(upToCount: 56), record.count == 56,
+                      record.readUInt32LE(at: 0) == 0x06064b50 else {
+                    throw Archive.Error.corruptArchive(fileURL)
+                }
+                totalEntries = record.readUInt64LE(at: 32)
+                cdSize = record.readUInt64LE(at: 40)
+                cdOffset = record.readUInt64LE(at: 48)
+            }
+
+            guard totalEntries <= 10_000_000, cdOffset + cdSize <= fileSize, cdSize <= 268_435_456 else {
                 throw Archive.Error.corruptArchive(fileURL)
             }
 
@@ -294,16 +454,40 @@ public enum Archive {
 
                 let method = cdData.readUInt16LE(at: offset + 10)
                 let crc = cdData.readUInt32LE(at: offset + 16)
-                let compSize = Int64(cdData.readUInt32LE(at: offset + 20))
-                let uncompSize = Int64(cdData.readUInt32LE(at: offset + 24))
+                var compSize = Int64(cdData.readUInt32LE(at: offset + 20))
+                var uncompSize = Int64(cdData.readUInt32LE(at: offset + 24))
                 let nameLen = Int(cdData.readUInt16LE(at: offset + 28))
                 let extraLen = Int(cdData.readUInt16LE(at: offset + 30))
                 let commentLen = Int(cdData.readUInt16LE(at: offset + 32))
                 let externalAttr = cdData.readUInt32LE(at: offset + 38)
-                let localOffset = UInt64(cdData.readUInt32LE(at: offset + 42))
+                var localOffset = UInt64(cdData.readUInt32LE(at: offset + 42))
 
                 let nameStart = offset + 46
-                guard nameStart + nameLen <= cdData.count else { break }
+                guard nameStart + nameLen + extraLen <= cdData.count else { break }
+
+                // ZIP64 extra field (0x0001): 64-bit values, in order, for
+                // each classic field that is saturated.
+                var extraPos = nameStart + nameLen
+                let extraEnd = extraPos + extraLen
+                while extraPos + 4 <= extraEnd {
+                    let tag = cdData.readUInt16LE(at: extraPos)
+                    let size = Int(cdData.readUInt16LE(at: extraPos + 2))
+                    let valuePos = extraPos + 4
+                    guard valuePos + size <= extraEnd else { break }
+                    if tag == 0x0001 {
+                        var p = valuePos
+                        if uncompSize == 0xFFFF_FFFF, p + 8 <= valuePos + size {
+                            uncompSize = Int64(cdData.readUInt64LE(at: p)); p += 8
+                        }
+                        if compSize == 0xFFFF_FFFF, p + 8 <= valuePos + size {
+                            compSize = Int64(cdData.readUInt64LE(at: p)); p += 8
+                        }
+                        if localOffset == 0xFFFF_FFFF, p + 8 <= valuePos + size {
+                            localOffset = cdData.readUInt64LE(at: p); p += 8
+                        }
+                    }
+                    extraPos = valuePos + size
+                }
                 let nameBytes = cdData.subdata(in: nameStart..<(nameStart + nameLen))
                 let filename = String(data: nameBytes, encoding: .utf8) ?? String(decoding: nameBytes, as: UTF8.self)
 
@@ -347,8 +531,8 @@ public enum Archive {
             let modTime: UInt16
             let modDate: UInt16
             let crc32: UInt32
-            let compressedSize: UInt32
-            let uncompressedSize: UInt32
+            let compressedSize: UInt64
+            let uncompressedSize: UInt64
             let externalAttributes: UInt32
             let localHeaderOffset: UInt64
         }
@@ -388,37 +572,134 @@ public enum Archive {
 
         public func addFile(at fileURL: URL, pathInZip: String) throws {
             verboseLog("[SideSign] Archive.Writer.addFile started: \(fileURL.path) -> \(pathInZip)")
-            let data = try Data(contentsOf: fileURL)
             let attributes = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)) ?? [:]
             let posixPerms = (attributes[.posixPermissions] as? NSNumber)?.uint32Value ?? 0o644
             let modDate = (attributes[.modificationDate] as? Date) ?? Date()
+            let fileSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
 
-            try writeEntry(
-                path: pathInZip,
-                data: data,
-                permissions: posixPerms,
-                isDir: false,
-                date: modDate
-            )
+            // Stream the file: a multi-GB entry must never be loaded whole
+            // (Data(contentsOf:) plus a compressed copy jetsam-kills the
+            // app on iPhone). Deflate goes to a temp file first so the
+            // local header can carry exact sizes without data descriptors.
+            var crc: UInt32 = 0
+            var payloadURL = fileURL
+            var payloadSize = fileSize
+            var method: UInt16 = 0
+            var tempURL: URL? = nil
+            defer { if let tempURL { try? FileManager.default.removeItem(at: tempURL) } }
+
+            #if canImport(Compression)
+            if compressLevel > 0 && fileSize > 0 {
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("sidesign-zip-\(UUID().uuidString).tmp")
+                if FileManager.default.createFile(atPath: tmp.path, contents: nil),
+                   let input = try? FileHandle(forReadingFrom: fileURL),
+                   let output = try? FileHandle(forWritingTo: tmp) {
+                    var compressed: UInt64 = 0
+                    var ok = true
+                    var stream = compression_stream(dst_ptr: nil, dst_size: 0, src_ptr: nil, src_size: 0, state: nil)
+                    if compression_stream_init(&stream, COMPRESSION_STREAM_ENCODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK {
+                        var dstBuffer = [UInt8](repeating: 0, count: 1_048_576)
+                        var status = COMPRESSION_STATUS_OK
+                        while ok && status == COMPRESSION_STATUS_OK {
+                            let chunk = (try? input.read(upToCount: 1_048_576)) ?? nil
+                            let isLast = chunk == nil || chunk!.isEmpty
+                            if let chunk, !chunk.isEmpty {
+                                crc = chunk.withUnsafeBytes { libdeflate_crc32(crc, $0.baseAddress, $0.count) }
+                            }
+                            let srcBuffer = [UInt8](chunk ?? Data())
+                            srcBuffer.withUnsafeBufferPointer { srcPtr in
+                                stream.src_ptr = srcPtr.baseAddress
+                                stream.src_size = srcBuffer.count
+                                while ok && (stream.src_size > 0 || isLast) {
+                                    dstBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                                        stream.dst_ptr = dstPtr.baseAddress
+                                        stream.dst_size = dstBuffer.count
+                                        let flags: Int32 = isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                                        status = compression_stream_process(&stream, flags)
+                                        let produced = dstBuffer.count - stream.dst_size
+                                        if produced > 0 {
+                                            do {
+                                                try output.write(contentsOf: Data(dstBuffer[0..<produced]))
+                                                compressed += UInt64(produced)
+                                            } catch { ok = false }
+                                        }
+                                        if status == COMPRESSION_STATUS_ERROR { ok = false }
+                                    }
+                                    if status == COMPRESSION_STATUS_END { break }
+                                    if isLast && stream.src_size == 0 && status == COMPRESSION_STATUS_OK {
+                                        // Finalize produced nothing and did not
+                                        // end: treat as failure, store instead.
+                                        ok = false
+                                    }
+                                }
+                            }
+                            if isLast { break }
+                        }
+                        compression_stream_destroy(&stream)
+                        try? output.synchronize()
+                        if ok && status == COMPRESSION_STATUS_END && compressed < fileSize {
+                            method = 8
+                            payloadURL = tmp
+                            payloadSize = compressed
+                            tempURL = tmp
+                        }
+                    }
+                    try? input.close()
+                    try? output.close()
+                    if tempURL == nil { try? FileManager.default.removeItem(at: tmp) }
+                }
+            }
+            #endif
+
+            if method == 0 {
+                // Stored: CRC pass over the file, streamed.
+                crc = 0
+                let input = try FileHandle(forReadingFrom: fileURL)
+                while let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty {
+                    crc = chunk.withUnsafeBytes { libdeflate_crc32(crc, $0.baseAddress, $0.count) }
+                }
+                try? input.close()
+            }
+
+            try writeEntryHeader(path: pathInZip, method: method, crc: crc,
+                                 compressedSize: payloadSize, uncompressedSize: fileSize,
+                                 permissions: posixPerms, isDir: false, date: modDate)
+            let payload = try FileHandle(forReadingFrom: payloadURL)
+            while let chunk = try payload.read(upToCount: 1_048_576), !chunk.isEmpty {
+                try fileHandle.write(contentsOf: chunk)
+                currentOffset += UInt64(chunk.count)
+            }
+            try? payload.close()
             verboseLog("[SideSign] Archive.Writer.addFile completed successfully")
         }
 
         public func writeFile(path: String, data: Data?, permissions: UInt32) throws {
             verboseLog("[SideSign] Archive.Writer.writeFile started for internal path: '\(path)'")
             let isDir = path.hasSuffix("/") || (data == nil)
-            try writeEntry(
-                path: path,
-                data: data ?? Data(),
-                permissions: permissions,
-                isDir: isDir,
-                date: Date()
-            )
-            verboseLog("[SideSign] Archive.Writer.writeFile completed successfully")
+            let payload = data ?? Data()
+            let crc: UInt32 = (isDir || payload.isEmpty) ? 0 :
+                payload.withUnsafeBytes { libdeflate_crc32(0, $0.baseAddress, $0.count) }
+            try writeEntryHeader(path: path, method: 0, crc: crc,
+                                 compressedSize: UInt64(payload.count),
+                                 uncompressedSize: UInt64(payload.count),
+                                 permissions: permissions, isDir: isDir, date: Date())
+            if !payload.isEmpty {
+                try fileHandle.write(contentsOf: payload)
+                currentOffset += UInt64(payload.count)
+            }
         }
 
-        private func writeEntry(
+        /// Writes the local header (with a ZIP64 extra field when sizes or
+        /// the offset saturate the classic 32-bit fields) and records the
+        /// central-directory entry. Caller streams the payload afterwards
+        /// and advances `currentOffset` by the payload size.
+        private func writeEntryHeader(
             path: String,
-            data: Data,
+            method: UInt16,
+            crc: UInt32,
+            compressedSize: UInt64,
+            uncompressedSize: UInt64,
             permissions: UInt32,
             isDir: Bool,
             date: Date
@@ -427,67 +708,37 @@ public enum Archive {
 
             let (dosDate, dosTime) = Self.dosDateTime(from: date)
             let nameData = Data(path.utf8)
-            let uncompressedSize = UInt32(data.count)
-
-            let crc: UInt32
-            if isDir || data.isEmpty {
-                crc = 0
-            } else {
-                crc = data.withUnsafeBytes { rawBuf in
-                    libdeflate_crc32(0, rawBuf.baseAddress, rawBuf.count)
-                }
-            }
-
-            var method: UInt16 = 0 // Store
-            var payload = data
-
-            if !isDir && !data.isEmpty && compressLevel > 0 {
-                if let compressor = libdeflate_alloc_compressor(Int32(compressLevel)) {
-                    defer { libdeflate_free_compressor(compressor) }
-                    let maxBound = libdeflate_deflate_compress_bound(compressor, data.count)
-                    var outBuf = [UInt8](repeating: 0, count: maxBound)
-
-                    let compressedLen = data.withUnsafeBytes { inBuf in
-                        libdeflate_deflate_compress(
-                            compressor,
-                            inBuf.baseAddress,
-                            inBuf.count,
-                            &outBuf,
-                            outBuf.count
-                        )
-                    }
-
-                    if compressedLen > 0 && compressedLen < data.count {
-                        method = 8 // Deflate
-                        payload = Data(outBuf.prefix(compressedLen))
-                    }
-                }
-            }
-
-            let compressedSize = UInt32(payload.count)
             let localHeaderOffset = currentOffset
+            let needsZip64 = compressedSize >= 0xFFFF_FFFF
+                || uncompressedSize >= 0xFFFF_FFFF
+                || localHeaderOffset >= 0xFFFF_FFFF
 
-            // Local File Header (30 bytes + filename)
+            var extra = Data()
+            if needsZip64 {
+                extra = Data(count: 4 + 16)
+                extra.writeUInt16LE(0x0001, at: 0)
+                extra.writeUInt16LE(16, at: 2)
+                extra.writeUInt64LE(uncompressedSize, at: 4)
+                extra.writeUInt64LE(compressedSize, at: 12)
+            }
+
             var localHeader = Data(count: 30)
             localHeader.writeUInt32LE(0x04034b50, at: 0)
-            localHeader.writeUInt16LE(20, at: 4) // Version needed
+            localHeader.writeUInt16LE(needsZip64 ? 45 : 20, at: 4)
             localHeader.writeUInt16LE(0x0800, at: 6) // UTF-8
             localHeader.writeUInt16LE(method, at: 8)
             localHeader.writeUInt16LE(dosTime, at: 10)
             localHeader.writeUInt16LE(dosDate, at: 12)
             localHeader.writeUInt32LE(crc, at: 14)
-            localHeader.writeUInt32LE(compressedSize, at: 18)
-            localHeader.writeUInt32LE(uncompressedSize, at: 22)
+            localHeader.writeUInt32LE(needsZip64 ? 0xFFFF_FFFF : UInt32(compressedSize), at: 18)
+            localHeader.writeUInt32LE(needsZip64 ? 0xFFFF_FFFF : UInt32(uncompressedSize), at: 22)
             localHeader.writeUInt16LE(UInt16(nameData.count), at: 26)
-            localHeader.writeUInt16LE(0, at: 28) // Extra field length
+            localHeader.writeUInt16LE(UInt16(extra.count), at: 28)
 
             try fileHandle.write(contentsOf: localHeader)
             try fileHandle.write(contentsOf: nameData)
-            if !payload.isEmpty {
-                try fileHandle.write(contentsOf: payload)
-            }
-
-            currentOffset += UInt64(30 + nameData.count + payload.count)
+            if !extra.isEmpty { try fileHandle.write(contentsOf: extra) }
+            currentOffset += UInt64(30 + nameData.count + extra.count)
 
             let externalAttr: UInt32
             if isDir {
@@ -516,43 +767,92 @@ public enum Archive {
             let cdStartOffset = currentOffset
             for record in centralDirectoryEntries {
                 let nameData = Data(record.filename.utf8)
+                let needsZip64 = record.compressedSize >= 0xFFFF_FFFF
+                    || record.uncompressedSize >= 0xFFFF_FFFF
+                    || record.localHeaderOffset >= 0xFFFF_FFFF
+
+                var extra = Data()
+                if needsZip64 {
+                    var values = Data()
+                    if record.uncompressedSize >= 0xFFFF_FFFF {
+                        var field = Data(count: 8); field.writeUInt64LE(record.uncompressedSize, at: 0); values += field
+                    }
+                    if record.compressedSize >= 0xFFFF_FFFF {
+                        var field = Data(count: 8); field.writeUInt64LE(record.compressedSize, at: 0); values += field
+                    }
+                    if record.localHeaderOffset >= 0xFFFF_FFFF {
+                        var field = Data(count: 8); field.writeUInt64LE(record.localHeaderOffset, at: 0); values += field
+                    }
+                    extra = Data(count: 4)
+                    extra.writeUInt16LE(0x0001, at: 0)
+                    extra.writeUInt16LE(UInt16(values.count), at: 2)
+                    extra += values
+                }
 
                 var cdHeader = Data(count: 46)
                 cdHeader.writeUInt32LE(0x02014b50, at: 0)
                 cdHeader.writeUInt16LE(0x031e, at: 4) // Version made by: UNIX 3.0
-                cdHeader.writeUInt16LE(20, at: 6) // Version needed: 2.0
+                cdHeader.writeUInt16LE(needsZip64 ? 45 : 20, at: 6)
                 cdHeader.writeUInt16LE(0x0800, at: 8) // UTF-8
                 cdHeader.writeUInt16LE(record.compressionMethod, at: 10)
                 cdHeader.writeUInt16LE(record.modTime, at: 12)
                 cdHeader.writeUInt16LE(record.modDate, at: 14)
                 cdHeader.writeUInt32LE(record.crc32, at: 16)
-                cdHeader.writeUInt32LE(record.compressedSize, at: 20)
-                cdHeader.writeUInt32LE(record.uncompressedSize, at: 24)
+                cdHeader.writeUInt32LE(record.compressedSize >= 0xFFFF_FFFF ? 0xFFFF_FFFF : UInt32(record.compressedSize), at: 20)
+                cdHeader.writeUInt32LE(record.uncompressedSize >= 0xFFFF_FFFF ? 0xFFFF_FFFF : UInt32(record.uncompressedSize), at: 24)
                 cdHeader.writeUInt16LE(UInt16(nameData.count), at: 28)
-                cdHeader.writeUInt16LE(0, at: 30) // Extra field length
+                cdHeader.writeUInt16LE(UInt16(extra.count), at: 30)
                 cdHeader.writeUInt16LE(0, at: 32) // File comment length
                 cdHeader.writeUInt16LE(0, at: 34) // Disk number start
                 cdHeader.writeUInt16LE(0, at: 36) // Internal attributes
                 cdHeader.writeUInt32LE(record.externalAttributes, at: 38)
-                cdHeader.writeUInt32LE(UInt32(record.localHeaderOffset), at: 42)
+                cdHeader.writeUInt32LE(record.localHeaderOffset >= 0xFFFF_FFFF ? 0xFFFF_FFFF : UInt32(record.localHeaderOffset), at: 42)
 
                 try fileHandle.write(contentsOf: cdHeader)
                 try fileHandle.write(contentsOf: nameData)
-                currentOffset += UInt64(46 + nameData.count)
+                if !extra.isEmpty { try fileHandle.write(contentsOf: extra) }
+                currentOffset += UInt64(46 + nameData.count + extra.count)
             }
 
-            let cdSize = UInt32(currentOffset - cdStartOffset)
-            let totalRecords = UInt16(centralDirectoryEntries.count)
+            let cdSize = currentOffset - cdStartOffset
+            let totalRecords = UInt64(centralDirectoryEntries.count)
+            let needsZip64EOCD = cdStartOffset >= 0xFFFF_FFFF
+                || cdSize >= 0xFFFF_FFFF
+                || totalRecords >= 0xFFFF
 
-            // End of Central Directory (EOCD: 22 bytes)
+            if needsZip64EOCD {
+                let zip64Offset = currentOffset
+                var record = Data(count: 56)
+                record.writeUInt32LE(0x06064b50, at: 0)
+                record.writeUInt64LE(44, at: 4) // Size of record after this field
+                record.writeUInt16LE(0x031e, at: 12) // Version made by
+                record.writeUInt16LE(45, at: 14) // Version needed
+                record.writeUInt32LE(0, at: 16) // Disk number
+                record.writeUInt32LE(0, at: 20) // Disk with CD
+                record.writeUInt64LE(totalRecords, at: 24)
+                record.writeUInt64LE(totalRecords, at: 32)
+                record.writeUInt64LE(cdSize, at: 40)
+                record.writeUInt64LE(cdStartOffset, at: 48)
+                try fileHandle.write(contentsOf: record)
+                currentOffset += 56
+
+                var locator = Data(count: 20)
+                locator.writeUInt32LE(0x07064b50, at: 0)
+                locator.writeUInt32LE(0, at: 4) // Disk with ZIP64 EOCD
+                locator.writeUInt64LE(zip64Offset, at: 8)
+                locator.writeUInt32LE(1, at: 16) // Total disks
+                try fileHandle.write(contentsOf: locator)
+                currentOffset += 20
+            }
+
             var eocd = Data(count: 22)
             eocd.writeUInt32LE(0x06054b50, at: 0)
             eocd.writeUInt16LE(0, at: 4) // Disk number
             eocd.writeUInt16LE(0, at: 6) // Disk with CD
-            eocd.writeUInt16LE(totalRecords, at: 8) // Entries this disk
-            eocd.writeUInt16LE(totalRecords, at: 10) // Total entries
-            eocd.writeUInt32LE(cdSize, at: 12) // CD size
-            eocd.writeUInt32LE(UInt32(cdStartOffset), at: 16) // CD start offset
+            eocd.writeUInt16LE(totalRecords >= 0xFFFF ? 0xFFFF : UInt16(totalRecords), at: 8)
+            eocd.writeUInt16LE(totalRecords >= 0xFFFF ? 0xFFFF : UInt16(totalRecords), at: 10)
+            eocd.writeUInt32LE(cdSize >= 0xFFFF_FFFF ? 0xFFFF_FFFF : UInt32(cdSize), at: 12)
+            eocd.writeUInt32LE(cdStartOffset >= 0xFFFF_FFFF ? 0xFFFF_FFFF : UInt32(cdStartOffset), at: 16)
             eocd.writeUInt16LE(0, at: 20) // Comment length
 
             try fileHandle.write(contentsOf: eocd)
@@ -616,6 +916,23 @@ private extension Data {
         let b2 = UInt32(self[idx + 2])
         let b3 = UInt32(self[idx + 3])
         return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+
+    func readUInt64LE(at offset: Int) -> UInt64 {
+        let idx = self.startIndex + offset
+        var value: UInt64 = 0
+        for i in 0..<8 {
+            value |= UInt64(self[idx + i]) << (i * 8)
+        }
+        return value
+    }
+
+    mutating func writeUInt64LE(_ value: UInt64, at offset: Int) {
+        var v = value.littleEndian
+        Swift.withUnsafeBytes(of: &v) { valBuf in
+            let idx = self.startIndex + offset
+            self.replaceSubrange(idx..<(idx + 8), with: valBuf)
+        }
     }
 
     mutating func writeUInt16LE(_ value: UInt16, at offset: Int) {
