@@ -227,7 +227,7 @@ public enum Archive {
                 }
             } else if entry.compressionMethod == 8 {
                 #if canImport(Compression)
-                var stream = compression_stream(dst_ptr: nil, dst_size: 0, src_ptr: nil, src_size: 0, state: nil)
+                var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!, dst_size: 0, src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!, src_size: 0, state: nil)
                 guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
                     throw Archive.Error.readFailed(fileURL)
                 }
@@ -597,7 +597,7 @@ public enum Archive {
                    let output = try? FileHandle(forWritingTo: tmp) {
                     var compressed: UInt64 = 0
                     var ok = true
-                    var stream = compression_stream(dst_ptr: nil, dst_size: 0, src_ptr: nil, src_size: 0, state: nil)
+                    var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!, dst_size: 0, src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!, src_size: 0, state: nil)
                     if compression_stream_init(&stream, COMPRESSION_STREAM_ENCODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK {
                         var dstBuffer = [UInt8](repeating: 0, count: 1_048_576)
                         var status = COMPRESSION_STATUS_OK
