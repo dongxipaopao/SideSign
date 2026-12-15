@@ -675,7 +675,12 @@ public enum Archive {
             defer { if let tempURL { try? FileManager.default.removeItem(at: tempURL) } }
 
             #if canImport(Compression)
-            if compressLevel > 0 && fileSize > 0 {
+            // Entries over 64 MB (game RomFS images) are stored, not
+            // deflated: they barely compress, and deflating one writes a
+            // second multi-GB temp file and burns minutes of CPU before
+            // the upload even starts. Stored entries stream straight
+            // from the source file.
+            if compressLevel > 0 && fileSize > 0 && fileSize <= 67_108_864 {
                 let tmp = FileManager.default.temporaryDirectory
                     .appendingPathComponent("sidesign-zip-\(UUID().uuidString).tmp")
                 if FileManager.default.createFile(atPath: tmp.path, contents: nil),
