@@ -240,12 +240,20 @@ public enum Archive {
 
             if entry.compressionMethod == 0 {
                 while remaining > 0 {
-                    let want = Int(min(Int64(chunkSize), remaining))
-                    guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
-                        throw Archive.Error.readFailed(fileURL)
+                    // autoreleasepool per chunk: FileHandle.read returns
+                    // Data backed by autoreleased NSData, and this whole
+                    // extraction is one synchronous call, so without a
+                    // pool drain per chunk every chunk read stays resident
+                    // and a multi-GB entry jetsam-kills the app despite
+                    // the nominal 1 MB streaming.
+                    try autoreleasepool {
+                        let want = Int(min(Int64(chunkSize), remaining))
+                        guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
+                            throw Archive.Error.readFailed(fileURL)
+                        }
+                        remaining -= Int64(data.count)
+                        try emit(data)
                     }
-                    remaining -= Int64(data.count)
-                    try emit(data)
                 }
             } else if entry.compressionMethod == 8 {
                 if entry.uncompressedSize == 0 {
@@ -271,11 +279,13 @@ public enum Archive {
                     while status == COMPRESSION_STATUS_OK {
                         if pending.isEmpty && remaining > 0 {
                             let want = Int(min(Int64(chunkSize), remaining))
-                            guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
-                                throw Archive.Error.readFailed(fileURL)
+                            pending = try autoreleasepool {
+                                guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
+                                    throw Archive.Error.readFailed(fileURL)
+                                }
+                                remaining -= Int64(data.count)
+                                return [UInt8](data)
                             }
-                            remaining -= Int64(data.count)
-                            pending = [UInt8](data)
                         }
                         let srcCount = pending.count
                         var produced = 0
@@ -317,11 +327,13 @@ public enum Archive {
                                 // decoder needs the next chunk appended to
                                 // the unconsumed tail before it can proceed.
                                 let want = Int(min(Int64(chunkSize), remaining))
-                                guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
-                                    throw Archive.Error.readFailed(fileURL)
+                                pending += try autoreleasepool {
+                                    guard let data = try fileHandle.read(upToCount: want), !data.isEmpty else {
+                                        throw Archive.Error.readFailed(fileURL)
+                                    }
+                                    remaining -= Int64(data.count)
+                                    return [UInt8](data)
                                 }
-                                remaining -= Int64(data.count)
-                                pending += [UInt8](data)
                                 continue
                             }
                             // No input left, no output produced, input not
@@ -693,7 +705,7 @@ public enum Archive {
                         var dstBuffer = [UInt8](repeating: 0, count: 1_048_576)
                         var status = COMPRESSION_STATUS_OK
                         while ok && status == COMPRESSION_STATUS_OK {
-                            let chunk = (try? input.read(upToCount: 1_048_576)) ?? nil
+                            let chunk = autoreleasepool { (try? input.read(upToCount: 1_048_576)) ?? nil }
                             let isLast = chunk == nil || chunk!.isEmpty
                             if let chunk, !chunk.isEmpty {
                                 crc = chunk.withUnsafeBytes { libdeflate_crc32(crc, $0.baseAddress, $0.count) }
@@ -753,8 +765,17 @@ public enum Archive {
                 // Stored: CRC pass over the file, streamed.
                 crc = 0
                 let input = try FileHandle(forReadingFrom: fileURL)
-                while let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty {
-                    crc = chunk.withUnsafeBytes { libdeflate_crc32(crc, $0.baseAddress, $0.count) }
+                while true {
+                    // Per-chunk pool: see extractStreaming. Without it the
+                    // autoreleased chunk Data accumulates to file size.
+                    let done = try autoreleasepool { () throws -> Bool in
+                        guard let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty else {
+                            return true
+                        }
+                        crc = chunk.withUnsafeBytes { libdeflate_crc32(crc, $0.baseAddress, $0.count) }
+                        return false
+                    }
+                    if done { break }
                 }
                 try? input.close()
             }
@@ -763,9 +784,16 @@ public enum Archive {
                                  compressedSize: payloadSize, uncompressedSize: fileSize,
                                  permissions: posixPerms, isDir: false, date: modDate)
             let payload = try FileHandle(forReadingFrom: payloadURL)
-            while let chunk = try payload.read(upToCount: 1_048_576), !chunk.isEmpty {
-                try fileHandle.write(contentsOf: chunk)
-                currentOffset += UInt64(chunk.count)
+            while true {
+                let done = try autoreleasepool { () throws -> Bool in
+                    guard let chunk = try payload.read(upToCount: 1_048_576), !chunk.isEmpty else {
+                        return true
+                    }
+                    try fileHandle.write(contentsOf: chunk)
+                    currentOffset += UInt64(chunk.count)
+                    return false
+                }
+                if done { break }
             }
             try? payload.close()
             verboseLog("[SideSign] Archive.Writer.addFile completed successfully")

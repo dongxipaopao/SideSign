@@ -82,7 +82,11 @@ extension FileManager {
                 withIntermediateDirectories: true
             )
 
-            try archive.extractCurrentFile(to: outputURL)
+            // Pool per entry so autoreleased data from one entry cannot
+            // accumulate across a whole multi-GB bundle extraction.
+            try autoreleasepool {
+                try archive.extractCurrentFile(to: outputURL)
+            }
 
             if permissions != 0 {
                 try setAttributes([.posixPermissions: NSNumber(value: permissions | 0o600)], ofItemAtPath: outputURL.path)
@@ -188,7 +192,9 @@ extension FileManager {
                 let permissions = Self.S_IFDIR + posixPermissions
                 try writer.writeFile(path: zipPath, data: nil, permissions: permissions)
             } else {
-                try writer.addFile(at: canonicalFileURL, pathInZip: zipPath)
+                try autoreleasepool {
+                    try writer.addFile(at: canonicalFileURL, pathInZip: zipPath)
+                }
             }
         }
 
@@ -233,7 +239,9 @@ extension FileManager {
                 let permissions = Self.S_IFDIR + posixPermissions
                 try writer.writeFile(path: zipPath, data: nil, permissions: permissions)
             } else {
-                try writer.addFile(at: canonicalFileURL, pathInZip: zipPath)
+                try autoreleasepool {
+                    try writer.addFile(at: canonicalFileURL, pathInZip: zipPath)
+                }
             }
         }
         try writer.close()
